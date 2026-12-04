@@ -456,7 +456,7 @@ Microsoftの[汎用COMエラー一覧](https://learn.microsoft.com/en-us/windows
 - Project範囲のformatter CheckとFast lint: PASS。Fast lintはformatterの検査であり、C#の専用静的解析を実行したという意味ではありません。
 - Coreの実行試験: 44チェック成功。HIDの独立した期待usage、4桁ゼロ埋め、Shift、F5/Enter、押下/解放、全文の事前拒否、immutable snapshot、確認前の非送信、取消、世代変更、部分失敗、解放失敗、非自動再送を検査。
 - 試験は外部テストフレームワークを追加せず、終了コードで失敗を伝える.NETコンソールとして実行。C#の分岐カバレッジは未測定で、計画の90%を達成したとはしない。
-- 既存のP0補助ツールについては、[検証準備記録](../docs/jis-ble-input-preflight.md)に24件のPowerShell試験と17件の診断判定試験を別記。
+- 既存のP0補助ツールについては、開発時の検証準備記録（公開対象外）に、24件のPowerShell試験と17件の診断判定試験を別記。
 
 ## 未実施・未達
 
