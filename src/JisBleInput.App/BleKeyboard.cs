@@ -467,7 +467,7 @@ internal sealed class BleKeyboard : IReportTransport, IAdvertisementPublisher, I
                 lastReport = report.ToArray();
                 return NotifyAsync(target.Id, report, cancellation);
             }
-        }, cancellation);
+        }, cancellation, isRelease: report.Length == 8 && report.All(value => value == 0));
 
     private async Task<bool> TryReleaseAsync(string id)
     {
@@ -480,6 +480,7 @@ internal sealed class BleKeyboard : IReportTransport, IAdvertisementPublisher, I
                 sent = NotifyAsync(id, new byte[8], CancellationToken.None);
             }
             await sent.ConfigureAwait(false);
+            lock (sync) { if (selected == id) lastReport = new byte[8]; }
             return true;
         }
         catch { return false; } // Retry on the next subscription change or periodic refresh.

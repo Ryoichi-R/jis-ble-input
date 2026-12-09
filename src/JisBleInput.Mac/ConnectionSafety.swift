@@ -60,3 +60,38 @@ struct ConnectionSafety {
         release = .accepted
     }
 }
+
+enum HidSubscriptionRemoval {
+    case unchanged, activeInputLost, lastInputLost
+
+    static func remove<ID: Hashable>(_ input: ID, preferred: ID, from subscriptions: inout Set<ID>) -> Self {
+        guard subscriptions.remove(input) != nil else { return .unchanged }
+        if subscriptions.isEmpty { return .lastInputLost }
+        return input == preferred ? .activeInputLost : .unchanged
+    }
+}
+
+// Each service instance has at most one add request in flight. Keep successful services installed.
+struct PeripheralServiceRegistration<ID: Hashable> {
+    private var pending: Set<ID>
+    private(set) var failed = Set<ID>()
+    private(set) var ready = false
+
+    init(_ ids: [ID] = []) {
+        pending = Set(ids)
+    }
+
+    mutating func complete(_ id: ID, succeeded: Bool) -> Bool {
+        guard pending.remove(id) != nil else { return false }
+        if !succeeded { failed.insert(id) }
+        ready = pending.isEmpty && failed.isEmpty
+        return true
+    }
+
+    mutating func retryFailed() -> Set<ID> {
+        let retry = failed
+        pending.formUnion(retry)
+        failed.removeAll()
+        return retry
+    }
+}

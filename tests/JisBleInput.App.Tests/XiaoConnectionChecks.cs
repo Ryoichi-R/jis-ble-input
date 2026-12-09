@@ -162,6 +162,7 @@ internal static class XiaoConnectionChecks
         catch (InvalidOperationException) { check(!removable.IsReady(removableTarget) && removable.Target is null && unplugged.Commands.Count == beforeWrite, "USB removal stops XIAO, clears the destination and sends nothing more"); }
         await StartupDisconnectAsync(check);
         await ReconnectChecksAsync(check);
+        await BoardSelectionChecksAsync(check);
     }
 
     // Hold the UI continuation after HELLO while the serial reader observes the unplug.
@@ -325,6 +326,57 @@ internal static class XiaoConnectionChecks
         }
     }
 
+    private static async Task BoardSelectionChecksAsync(Action<bool, string> check)
+    {
+        var boardA = new XiaoUsbPort("COM999", "0011223344556677");
+        var boardB = new XiaoUsbPort("COM998", "0011223344556678");
+        var directory = System.IO.Path.Combine(Environment.CurrentDirectory, "_internal", "build-cache",
+            "test-data", "board-selection", Guid.NewGuid().ToString("N"));
+        new TransportPreferencesStore(System.IO.Path.Combine(directory, "transport-preferences.json"))
+            .Save(new(Method: ConnectionMethod.XiaoUsb, BoardHash: boardA.Hash));
+        var ports = new List<XiaoUsbPort> { boardB };
+        var opened = new List<XiaoUsbPort>();
+        ChannelFake? channel = null;
+        var keyboard = new XiaoSerialKeyboard(port =>
+        {
+            opened.Add(port);
+            return channel = new ChannelFake { BoardSerial = port.Serial };
+        });
+        var window = new MainWindow(System.Runtime.InteropServices.Architecture.Arm64, true, directory,
+            keyboardConnection: keyboard)
+        { DiscoverPorts = () => ports.ToArray() };
+        try
+        {
+            window.Show();
+            await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            await window.TryReconnectXiaoAsync();
+            check(opened.Count == 0, "startup never substitutes another board for an absent saved board");
+            ports.Add(boardA);
+            await window.TryReconnectXiaoAsync();
+            check(opened.SequenceEqual([boardA]) && keyboard.IsStarted, "a saved board arriving after startup connects");
+            channel!.Unplug();
+            check(await UntilAsync(() => !keyboard.IsStarted), "board A disconnects before manual board selection");
+            window.OpenSettings();
+            var chooser = UiTestProgram.Find<ComboBox>(window.OwnedWindows.Cast<System.Windows.Window>().Single(), "XiaoPorts");
+            chooser.SelectedItem = boardB;
+            await window.TryReconnectXiaoAsync();
+            check(keyboard.Port == boardB && Equals(chooser.SelectedItem, boardB) && opened.Count == 1,
+                "a timer never replaces a new manual board choice with the previous board");
+            await window.StartConnectionAsync(false);
+            channel!.Unplug();
+            check(await UntilAsync(() => !keyboard.IsStarted), "manually connected board B disconnects");
+            await window.TryReconnectXiaoAsync();
+            check(opened.SequenceEqual([boardA, boardB, boardB]) && keyboard.IsStarted
+                && !channel!.Commands.Any(command => command is XiaoCommand.Arm or XiaoCommand.Report),
+                "after manual confirmation only board B reconnects, without sending keys");
+        }
+        finally
+        {
+            window.PrepareForSessionEnd();
+            window.Close();
+        }
+    }
+
     private sealed class ChannelFake : IXiaoChannel
     {
         private readonly Channel<byte[]> input = Channel.CreateUnbounded<byte[]>();
@@ -332,6 +384,7 @@ internal static class XiaoConnectionChecks
         private uint generation = 5;
         private byte flags = 7 | 16 | 64;
         private byte[]? heldReply;
+        public string BoardSerial { get; init; } = "0011223344556677";
         public string? Mismatch { get; init; }
         public byte FirmwarePatch { get; init; }
         public bool FailClear { get; init; }
@@ -346,7 +399,7 @@ internal static class XiaoConnectionChecks
         {
             var state = new byte[57];
             "JBI1"u8.CopyTo(state); state[4] = flags; state[5] = 1;
-            Convert.FromHexString(Mismatch == "board" ? "0011223344556678" : "0011223344556677").CopyTo(state, 6);
+            Convert.FromHexString(Mismatch == "board" ? "0011223344556678" : BoardSerial).CopyTo(state, 6);
             state[14] = 1;
             SHA256.HashData(HidKeyboardMap.Descriptor).CopyTo(state, 22);
             if (Mismatch == "descriptor") state[22] ^= 1;

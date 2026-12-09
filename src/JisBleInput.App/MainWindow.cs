@@ -65,8 +65,8 @@ internal sealed class MainWindow : Window
     private bool updatingTransport;
     private bool preparingTransfer;
     private bool stoppingTransfer;
-    // Board of the last successful XIAO USB link; null means no automatic USB reconnection.
-    private string? xiaoLinkBoard;
+    // A saved startup board or a successfully opened board. An explicit selection cancels the old retry.
+    private string? xiaoReconnectBoard;
     // Destination the user chose in this run; restored after a brief link drop.
     private string? sessionPeerId;
     internal Func<IReadOnlyList<XiaoUsbPort>> DiscoverPorts { get; set; } = XiaoUsbPort.Discover;
@@ -449,6 +449,7 @@ internal sealed class MainWindow : Window
         usbPorts.SelectionChanged += (_, _) =>
         {
             if (!xiaoAvailable || updatingTransport || bluetooth is not XiaoSerialKeyboard xiao || working || xiao.IsStarted) return;
+            xiaoReconnectBoard = null;
             var selectedPort = usbPorts.SelectedItem as XiaoUsbPort;
             if (selectedPort is { Connectable: false })
             {
@@ -475,8 +476,14 @@ internal sealed class MainWindow : Window
         {
             if (autoStartBluetooth && connectionPreferences.ShouldAutoStart && !attemptedStart && !closing)
             {
-                if (!bluetooth.UsesLocalBluetooth) DiscoverXiaoPorts();
-                await StartBluetoothAsync(newPairing: false);
+                if (bluetooth is XiaoSerialKeyboard xiao)
+                {
+                    xiaoReconnectBoard = transportPreferences.BoardHash;
+                    DiscoverXiaoPorts();
+                    if (xiao.Port is null) return;
+                    await StartBluetoothAsync(newPairing: false, automatic: true);
+                }
+                else await StartBluetoothAsync(newPairing: false);
             }
         };
         refresh.Click += async (_, _) => await RefreshConnectionsAsync();
@@ -571,7 +578,7 @@ internal sealed class MainWindow : Window
             else if (!ports.Any(port => port.Connectable)) connection.Text = XiaoPortHint(ports[0]);
             else if (remembered is null) connection.Text = "USB接続した基板を選択し、「再接続」または「PCを追加」を押してください。";
         }
-        catch (Exception error) { message.Text = $"USB一覧を取得できません: {error.Message}"; }
+        catch (Exception error) { xiao.Port = null; message.Text = $"USB一覧を取得できません: {error.Message}"; }
         finally { updatingTransport = false; }
     }
 
@@ -609,7 +616,7 @@ internal sealed class MainWindow : Window
                     throw new InvalidOperationException("Bluetoothの終了・復帰が未確認です。Windows設定で確認してから再試行してください。");
             }
             bluetooth.Dispose();
-            xiaoLinkBoard = null;
+            xiaoReconnectBoard = null;
             sessionPeerId = null;
             bluetooth = CreateConnection(nextMethod);
             AttachConnectionEvents();
@@ -822,8 +829,8 @@ internal sealed class MainWindow : Window
             // Keep the message that explained the original failure; retry only transient USB errors.
             if (automatic)
             {
-                if (error is not (IOException or TimeoutException or UnauthorizedAccessException)) xiaoLinkBoard = null;
-                if (!closing) connection.Text = xiaoLinkBoard is null
+                if (error is not (IOException or TimeoutException or UnauthorizedAccessException)) xiaoReconnectBoard = null;
+                if (!closing) connection.Text = xiaoReconnectBoard is null
                     ? $"XIAOへ自動で再接続できませんでした。{error.Message}"
                     : "XIAOへの自動再接続を数秒おきに試しています。";
             }
@@ -852,19 +859,19 @@ internal sealed class MainWindow : Window
 
     private void RememberConnectedXiao()
     {
-        if (bluetooth is XiaoSerialKeyboard { IsStarted: true, Port: { } port }) xiaoLinkBoard = port.Hash;
+        if (bluetooth is XiaoSerialKeyboard { IsStarted: true, Port: { } port }) xiaoReconnectBoard = port.Hash;
     }
 
     // After a USB fault the session is gone; HELLO starts a new one and discards any earlier ARM.
     internal async Task TryReconnectXiaoAsync()
     {
-        if (!xiaoAvailable || closing || working || xiaoLinkBoard is null || !connectionPreferences.AutoReconnect
+        if (!xiaoAvailable || closing || working || xiaoReconnectBoard is null || !connectionPreferences.AutoReconnect
             || bluetooth is not XiaoSerialKeyboard xiao || xiao.IsStarted) return;
         XiaoUsbPort? port;
         try
         {
             var ports = DiscoverPorts();
-            port = ports.FirstOrDefault(candidate => candidate.Connectable && candidate.Hash == xiaoLinkBoard);
+            port = ports.FirstOrDefault(candidate => candidate.Connectable && candidate.Hash == xiaoReconnectBoard);
             if (port is null) return;
             updatingTransport = true;
             try { usbPorts.ItemsSource = ports; usbPorts.SelectedItem = port; }

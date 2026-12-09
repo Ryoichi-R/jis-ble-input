@@ -27,7 +27,7 @@ final class KeyboardSender: NSObject, NSApplicationDelegate, NSTextViewDelegate,
     private var manager: CBPeripheralManager?
     private var statusItem: NSStatusItem?
     private var services: [CBMutableService] = []
-    private var registered = Set<CBUUID>()
+    private var registration = PeripheralServiceRegistration<ObjectIdentifier>()
     private var inputCharacteristics: [CBMutableCharacteristic] = []
     private var subscriber: CBCentral?
     private let receiverApproval = ReceiverApproval(defaults: .standard)
@@ -39,7 +39,6 @@ final class KeyboardSender: NSObject, NSApplicationDelegate, NSTextViewDelegate,
     private var transferActivity: NSObjectProtocol?
     private var transferAbortedForLED = false
     private var outputCharacteristics: [CBMutableCharacteristic] = []
-    private var initialized = false
     private let controlUUID = CBUUID(string: "D87CABD2-6D7B-4839-B333-F0847F7F104B")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -167,8 +166,12 @@ final class KeyboardSender: NSObject, NSApplicationDelegate, NSTextViewDelegate,
         alert.accessoryView = layoutRow
         alert.addButton(withTitle: "閉じる")
         let offerReleaseRetry = safety.connected && safety.release == .timedOut
+        let offerServiceRetry = canRetryServiceRegistration
         if offerReleaseRetry {
             alert.addButton(withTitle: "キー解放を再試行")
+            alert.buttons[1].keyEquivalent = ""
+        } else if offerServiceRetry {
+            alert.addButton(withTitle: "サービス登録を再試行")
             alert.buttons[1].keyEquivalent = ""
         } else if canRetryAdvertising {
             alert.addButton(withTitle: "広告を再試行")
@@ -185,6 +188,8 @@ final class KeyboardSender: NSObject, NSApplicationDelegate, NSTextViewDelegate,
             guard response == .alertSecondButtonReturn else { return }
             if offerReleaseRetry {
                 self.releaseKey(manual: true)
+            } else if offerServiceRetry {
+                self.retryServiceRegistration()
             } else if self.canRetryAdvertising {
                 self.startAdvertising()
             }
@@ -283,8 +288,19 @@ final class KeyboardSender: NSObject, NSApplicationDelegate, NSTextViewDelegate,
             (simulatedWrite != nil || (manager?.state == .poweredOn && activeInput != nil))
     }
 
+    private var canRetryServiceRegistration: Bool {
+        manager?.state == .poweredOn && !registration.failed.isEmpty && sendTask == nil
+    }
+
+    private func retryServiceRegistration() {
+        guard canRetryServiceRegistration, let manager else { return }
+        let retry = registration.retryFailed()
+        showConnection("Bluetoothサービスの登録を再試行しています。")
+        for service in services where retry.contains(ObjectIdentifier(service)) { manager.add(service) }
+    }
+
     private var canRetryAdvertising: Bool {
-        manager?.state == .poweredOn && !services.isEmpty && registered.count == services.count
+        manager?.state == .poweredOn && registration.ready
             && !receiverIsConnected && sendTask == nil
     }
 
@@ -371,8 +387,10 @@ final class KeyboardSender: NSObject, NSApplicationDelegate, NSTextViewDelegate,
         guard peripheral.state == .poweredOn else {
             changeConnection(connected: false)
             resetReceiver()
-            initialized = false
-            registered.removeAll()
+            registration = PeripheralServiceRegistration()
+            services.removeAll()
+            inputCharacteristics.removeAll()
+            outputCharacteristics.removeAll()
             let message: String
             switch peripheral.state {
             case .poweredOff: message = "MacのBluetoothをオンにしてください。"
@@ -383,8 +401,7 @@ final class KeyboardSender: NSObject, NSApplicationDelegate, NSTextViewDelegate,
             showConnection(message)
             return
         }
-        guard !initialized else { return }
-        initialized = true
+        guard services.isEmpty else { return }
         inputCharacteristics = [input("2A4D", reportDescriptor: true), input("2A22", reportDescriptor: false)]
         outputCharacteristics = [output("2A4D", reportDescriptor: true), output("2A32", reportDescriptor: false)]
         let hid = CBMutableService(type: uuid("1812"), primary: true)
@@ -406,17 +423,19 @@ final class KeyboardSender: NSObject, NSApplicationDelegate, NSTextViewDelegate,
                                     properties: [.read], value: Data([1]), permissions: [.readable])
         ]
         services = [hid, battery, control]
+        registration = PeripheralServiceRegistration(services.map { ObjectIdentifier($0) })
         for service in services { peripheral.add(service) }
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
+        guard manager === peripheral, peripheral.state == .poweredOn,
+              registration.complete(ObjectIdentifier(service), succeeded: error == nil) else { return }
         if let error = error as NSError? {
-            showConnection("Bluetoothサービスの登録に失敗しました（\(error.code)）。")
+            showConnection("Bluetoothサービスの登録に失敗しました（\(error.code)）。設定から再試行できます。")
             return
         }
         print("ADD OK \(service.uuid.uuidString)")
-        registered.insert(service.uuid)
-        if registered.count == services.count { startAdvertising() }
+        if registration.ready { startAdvertising() }
     }
 
     private func startAdvertising() {
@@ -497,9 +516,17 @@ final class KeyboardSender: NSObject, NSApplicationDelegate, NSTextViewDelegate,
                            didUnsubscribeFrom characteristic: CBCharacteristic) {
         guard subscriber?.identifier == central.identifier,
               inputCharacteristics.contains(where: { $0 === characteristic }) else { return }
-        bestEffortReleaseBeforeBoundary()
-        subscriptions.remove(characteristic.uuid)
-        if subscriptions.isEmpty { resetReceiver() }
+        removeInputSubscription(characteristic.uuid)
+    }
+
+    private func removeInputSubscription(_ id: CBUUID) {
+        let preferred = inputCharacteristics[protocolMode == 1 ? 0 : 1].uuid
+        switch HidSubscriptionRemoval.remove(id, preferred: preferred, from: &subscriptions) {
+        case .unchanged: return
+        case .lastInputLost: resetReceiver()
+        case .activeInputLost: break
+        }
+        // The previous input is no longer subscribed. Re-establish release on the next usable input.
         changeConnection(connected: activeInput != nil && !sleeping)
         showConnection("HID購読が変更されました。LED通知・キー解放を再確認します。")
     }
@@ -920,6 +947,11 @@ final class KeyboardSender: NSObject, NSApplicationDelegate, NSTextViewDelegate,
             precondition(!screen.mode.isEnabled && !screen.speed.isEnabled)
         }
         await startAndPause()
+        inputCharacteristics = [input("2A4D", reportDescriptor: true), input("2A22", reportDescriptor: false)]
+        subscriptions = Set(inputCharacteristics.map(\.uuid))
+        let generationBeforeUnsubscribe = safety.generation
+        removeInputSubscription(inputCharacteristics[1].uuid)
+        precondition(sendTask != nil && safety.generation == generationBeforeUnsubscribe && safety.canSend(.ascii))
         input.mode = .japanese
         updateButtons()
         precondition(!screen.send.isEnabled)

@@ -1364,6 +1364,26 @@ Check(offThreadTransport.Frames > 4 && uiContext.Posts == 0,
     await reports.WriteAsync("A", () => Task.CompletedTask, CancellationToken.None);
     Check(!reports.NeedsRelease("A"), "successful release re-enables the original receiver");
 }
+{
+    var reports = new HidReportQueue();
+    await reports.WriteAsync("A", () => Task.CompletedTask, CancellationToken.None);
+    try { await reports.WriteAsync("A", () => Task.FromException(new IOException("key-up failed")), CancellationToken.None, isRelease: true); }
+    catch (IOException) { }
+    Check(reports.NeedsRelease("A"), "a failed key notification creates a release obligation without a disconnect");
+    var unexpectedWrites = 0;
+    await RejectAsync(() => reports.WriteAsync("A", () => { unexpectedWrites++; return Task.CompletedTask; }, CancellationToken.None),
+        "input cannot overtake an unconfirmed key release");
+    await reports.RecoverAsync(id => Task.FromResult(false));
+    Check(unexpectedWrites == 0 && reports.NeedsRelease("A"), "an unsuccessful recovery keeps the original receiver blocked");
+    await reports.RecoverAsync(id => Task.FromResult(id == "A"));
+    Check(!reports.NeedsRelease("A"), "periodic recovery enables the receiver after confirmed release");
+    reports.RequireRelease("A");
+    await reports.WriteAsync("A", () => { reports.RequireRelease("A"); return Task.CompletedTask; },
+        CancellationToken.None, isRelease: true);
+    Check(reports.NeedsRelease("A"), "a successful cleanup cannot clear a later disconnect obligation");
+    await reports.WriteAsync("A", () => Task.CompletedTask, CancellationToken.None, isRelease: true);
+    Check(!reports.NeedsRelease("A"), "a confirmed final zero report satisfies the current obligation");
+}
 await XiaoChecks.RunAsync(Check);
 Console.WriteLine($"Passed: {passed}");
 

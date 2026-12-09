@@ -59,4 +59,27 @@ templates.replaceBody(at: 0, with: "ASCII")
 precondition(TextTemplates(defaults: defaults).entries[0].body == "ASCII")
 templates.remove(at: 0)
 precondition(TextTemplates(defaults: defaults).entries.isEmpty)
-print("ASCII product safety checks passed")
+for (preferred, other) in [("report", "boot"), ("boot", "report")] {
+    var routes: Set = [preferred, other]
+    precondition(HidSubscriptionRemoval.remove(other, preferred: preferred, from: &routes) == .unchanged)
+    precondition(routes == [preferred])
+    precondition(HidSubscriptionRemoval.remove(other, preferred: preferred, from: &routes) == .unchanged)
+    precondition(HidSubscriptionRemoval.remove(preferred, preferred: preferred, from: &routes) == .lastInputLost)
+    routes = [preferred, other]
+    precondition(HidSubscriptionRemoval.remove(preferred, preferred: preferred, from: &routes) == .activeInputLost)
+    precondition(routes == [other])
+}
+
+var services = PeripheralServiceRegistration(["hid", "battery", "control"])
+precondition(services.complete("hid", succeeded: true))
+precondition(services.complete("battery", succeeded: false))
+precondition(!services.ready && services.retryFailed() == ["battery"])
+precondition(services.retryFailed().isEmpty && !services.ready)
+precondition(services.complete("control", succeeded: true) && !services.ready)
+precondition(services.complete("battery", succeeded: false) && !services.ready)
+precondition(services.retryFailed() == ["battery"])
+precondition(services.complete("battery", succeeded: true) && services.ready)
+precondition(!services.complete("battery", succeeded: true))
+services = PeripheralServiceRegistration(["new instance"])
+precondition(!services.complete("hid", succeeded: true) && !services.ready)
+print("ASCII and peripheral recovery checks passed")

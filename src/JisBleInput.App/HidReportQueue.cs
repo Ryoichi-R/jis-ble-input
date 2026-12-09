@@ -11,13 +11,26 @@ internal sealed class HidReportQueue
     public void RequireRelease(string id) => pending[id] = new object();
     public bool NeedsRelease(string id) => pending.ContainsKey(id);
 
-    public async Task WriteAsync(string id, Func<Task> notify, CancellationToken cancellation)
+    public async Task WriteAsync(string id, Func<Task> notify, CancellationToken cancellation, bool isRelease = false)
     {
-        await writer.WaitAsync(cancellation).ConfigureAwait(false);
+        try { await writer.WaitAsync(cancellation).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (isRelease)
+        {
+            RequireRelease(id);
+            throw;
+        }
         try
         {
-            if (NeedsRelease(id)) throw new InvalidOperationException("受信側のキー解放を待っています。");
-            await notify().ConfigureAwait(false);
+            pending.TryGetValue(id, out var ticket);
+            if (ticket is not null && !isRelease) throw new InvalidOperationException("受信側のキー解放を待っています。");
+            try { await notify().ConfigureAwait(false); }
+            catch
+            {
+                // A failed notification leaves the receiver's key state unknown.
+                RequireRelease(id);
+                throw;
+            }
+            if (ticket is not null) pending.TryRemove(new KeyValuePair<string, object>(id, ticket));
         }
         finally { writer.Release(); }
     }
