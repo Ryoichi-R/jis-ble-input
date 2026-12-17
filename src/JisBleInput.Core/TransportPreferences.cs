@@ -15,7 +15,7 @@ public static class ConnectionAvailability
     };
 }
 
-public sealed record TransportPreferences(int Version = 1, ConnectionMethod Method = ConnectionMethod.LocalBluetooth, string? BoardHash = null, string? PeerHash = null)
+public sealed record TransportPreferences(int Version = 1, ConnectionMethod Method = ConnectionMethod.LocalBluetooth, string? BoardHash = null, string? PeerHash = null, bool AutoParkPointer = true)
 {
     public void Validate()
     {

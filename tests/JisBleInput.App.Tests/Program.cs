@@ -577,10 +577,18 @@ internal static class UiTestProgram
                         "choosing the XIAO PC clears the guidance and becomes ready");
                     var speed = Find<ComboBox>(window, "InputSpeed");
                     var mode = Find<ComboBox>(window, "InputMode");
-                    Check(speed.Items.Cast<string>().SequenceEqual(new[] { "遅め（約240 ms/文字）", "標準（約205 ms/文字）", "最速（約175 ms/文字）" })
+                    Check(speed.Items.Cast<string>().SequenceEqual(new[] { "遅め（約600 ms/文字）", "標準（約205 ms/文字）", "最速（約175 ms/文字）" })
                         && speed.SelectedIndex == 1, "XIAO Japanese shows three production presets and defaults to standard");
+                    speed.SelectedIndex = 0;
+                    var send = Find<Button>(window, "SendButton");
+                    Check(window.SelectedOptions().Speed == JapaneseSpeed.XiaoSlow
+                        && speed.ToolTip.ToString()!.Contains("安定優先") && speed.ToolTip.ToString()!.Contains("150 ms")
+                        && !speed.ToolTip.ToString()!.Contains("秒") && speed.Items.Cast<string>().All(label => label.Contains(" ms/文字"))
+                        && send.ToolTip.ToString()!.Contains("マウスポインター"),
+                        "XIAO Japanese slow uses the existing slot with IME and pointer guidance");
                     speed.SelectedIndex = 2;
                     mode.SelectedIndex = 1;
+                    Check(send.ToolTip.ToString()!.Contains("左上"), "XIAO ASCII also describes pointer parking");
                     Check(speed.Items.Cast<string>().SequenceEqual(new[] { "遅め（約65 ms/文字）", "標準（約30 ms/文字）", "最速（約25 ms/文字）" })
                         && speed.SelectedIndex == 1, "XIAO ASCII shows three production presets and defaults to standard");
                     speed.SelectedIndex = 2;

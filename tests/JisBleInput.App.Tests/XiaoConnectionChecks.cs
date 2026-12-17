@@ -8,7 +8,14 @@ internal static class XiaoConnectionChecks
 {
     internal static async Task RunAsync(Action<bool, string> check)
     {
-        foreach (var mismatch in new[] { "board", "firmware", "descriptor" })
+        var mouseMap = HidKeyboardMap.XiaoDescriptor.AsSpan(HidKeyboardMap.Descriptor.Length);
+        byte[] relativeAxes = [0x09, 0x30, 0x09, 0x31, 0x16, 0x01, 0xF0, 0x26, 0xFF, 0x0F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x06];
+        check(HidKeyboardMap.XiaoDescriptor.AsSpan(0, HidKeyboardMap.Descriptor.Length).SequenceEqual(HidKeyboardMap.Descriptor)
+            && mouseMap.IndexOf(relativeAxes) > 0 && mouseMap.IndexOf(new byte[] { 0x26, 0xFF, 0x7F }) < 0,
+            "XIAO 0.2.2 mouse uses relative X/Y (-4095..4095) instead of the retired absolute axes");
+        check(XiaoStatus.SupportedFirmware.Contains("0.2.1") && XiaoStatus.SupportedFirmware.Contains("0.2.2") && !XiaoStatus.SupportedFirmware.Contains("0.2.0"),
+            "the retired absolute-pointer FW 0.2.0 is no longer accepted");
+        foreach (var mismatch in new[] { "board", "firmware", "descriptor", "new-map-old-fw", "old-map-new-fw", "retired-0.2.0" })
         {
             using var channel = new ChannelFake { Mismatch = mismatch };
             using var keyboard = new XiaoSerialKeyboard(_ => channel) { Port = new("COM999", "0011223344556677") };
@@ -44,6 +51,7 @@ internal static class XiaoConnectionChecks
                 .SequenceEqual(new[] { XiaoCommand.Arm, XiaoCommand.Report, XiaoCommand.Release, XiaoCommand.Disarm }),
             "XIAO stop sends release and disarm after the pending ACK and keeps the connection");
         await StateChangeStopChecksAsync(check);
+        await PointerChecksAsync(check);
         using (var notReady = new ChannelFake { RejectArm = true })
         {
             var keyboard = new XiaoSerialKeyboard(_ => notReady) { Port = new("COM999", "0011223344556677") };
@@ -209,6 +217,93 @@ internal static class XiaoConnectionChecks
             await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.ApplicationIdle);
         }
         return condition();
+    }
+
+    private static async Task PointerChecksAsync(Action<bool, string> check)
+    {
+        foreach (var scenario in new[] { "Japanese", "ASCII", "disabled", "disabledBoot", "prepare", "legacy", "reject", "stop", "disconnect", "boot", "invalid" })
+        {
+            using var channel = new ChannelFake
+            {
+                Composite = scenario != "legacy", Boot = scenario is "boot" or "disabledBoot",
+                RejectPark = scenario == "reject", HoldPark = scenario is "stop" or "disconnect"
+            };
+            var keyboard = new XiaoSerialKeyboard(_ => channel) { Port = new("COM999", "0011223344556677") };
+            var directory = System.IO.Path.Combine(Environment.CurrentDirectory, "_internal", "build-cache", "test-data",
+                "xiao-pointer", Guid.NewGuid().ToString("N"));
+            var window = new MainWindow(System.Runtime.InteropServices.Architecture.Arm64, false, directory, keyboardConnection: keyboard);
+            try
+            {
+                await window.StartConnectionAsync(false);
+                keyboard.Select(keyboard.Hosts.Single().Id);
+                UiTestProgram.Find<ComboBox>(window, "InputMode").SelectedIndex = scenario == "ASCII" ? 1 : 0;
+                UiTestProgram.Find<TextBox>(window, "Editor").Text = scenario switch { "ASCII" => "AB", "invalid" => "", _ => "橋橋" };
+                if (scenario is "disabled" or "disabledBoot")
+                {
+                    window.Show();
+                    window.OpenSettings();
+                    var settings = window.OwnedWindows.Cast<System.Windows.Window>().Single();
+                    var toggle = UiTestProgram.Find<CheckBox>(settings, "XiaoAutoPark");
+                    check(toggle.IsChecked == true && toggle.IsEnabled, "pointer setting defaults to enabled");
+                    toggle.IsChecked = false;
+                    var store = new TransportPreferencesStore(System.IO.Path.Combine(directory, "transport-preferences.json"));
+                    check(!store.Load().AutoParkPointer, "disabled pointer preference persists");
+                    settings.Close();
+                }
+                var sending = window.SendToAsync(keyboard.Target!, prepareOnly: scenario == "prepare");
+                if (channel.HoldPark)
+                {
+                    await channel.ReportWritten.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                    check(!channel.Commands.Contains(XiaoCommand.Report), "no keyboard input before mouse ACK");
+                    if (scenario == "stop")
+                        UiTestProgram.Find<Button>(window, "StopButton").RaiseEvent(new System.Windows.RoutedEventArgs(Button.ClickEvent));
+                    else
+                    {
+                        await channel.ChangeAsync(6, 64);
+                        check(await UntilAsync(() => !keyboard.HasConnectedHost), "disconnected before pointer acknowledgement");
+                    }
+                    if (scenario == "stop")
+                        check(await UntilAsync(() => channel.Commands.Contains(XiaoCommand.Disarm)),
+                            "stop issues DISARM before the pending movement replies");
+                    channel.AcknowledgeHeldResponse(XiaoResult.Rejected);
+                }
+                await sending.WaitAsync(TimeSpan.FromSeconds(5));
+                var commands = channel.Commands.Where(c => c != XiaoCommand.Ping).ToArray();
+                if (scenario == "stop")
+                    check(commands.Count(c => c == XiaoCommand.Disarm) == 1 && keyboard.IsStarted, "stop drains replies without double disarm or disconnect");
+                var parks = commands.Count(c => c == XiaoCommand.ParkPointer);
+                check(!channel.NonemptyPark, "parking command never contains buttons or coordinates");
+                switch (scenario)
+                {
+                    case "Japanese":
+                    case "ASCII":
+                        check(parks == 1 && Array.IndexOf(commands, XiaoCommand.ParkPointer) == Array.IndexOf(commands, XiaoCommand.Arm) + 1
+                            && Array.IndexOf(commands, XiaoCommand.Report) == Array.IndexOf(commands, XiaoCommand.ParkPointer) + 1
+                            && channel.FirstKeyAfterPark >= TimeSpan.FromMilliseconds(290) && commands[^1] == XiaoCommand.Disarm,
+                            $"{scenario} waits for one pointer move and settling time before the first key");
+                        break;
+                    case "disabled":
+                    case "disabledBoot":
+                    case "prepare":
+                    case "legacy":
+                        check(parks == 0 && commands.Contains(XiaoCommand.Report), $"{scenario} sends keys without pointer motion");
+                        break;
+                    case "invalid":
+                        check(parks == 0 && !commands.Contains(XiaoCommand.Arm), "empty text has no side effects");
+                        break;
+                    default:
+                        check(parks == (scenario == "boot" ? 0 : 1) && !commands.Contains(XiaoCommand.Report)
+                            && (scenario == "disconnect" || commands[^1] == XiaoCommand.Disarm),
+                            $"{scenario} blocks all text and never retries the movement");
+                        break;
+                }
+            }
+            finally
+            {
+                window.PrepareForSessionEnd();
+                window.Close();
+            }
+        }
     }
 
     private static async Task StateChangeStopChecksAsync(Action<bool, string> check)
@@ -392,6 +487,13 @@ internal static class XiaoConnectionChecks
         public bool HoldReport { get; set; }
         public bool DropArm { get; init; }
         public bool RejectArm { get; init; }
+        public bool Composite { get; init; }
+        public bool Boot { get; init; }
+        public bool RejectPark { get; init; }
+        public bool HoldPark { get; init; }
+        public bool NonemptyPark { get; private set; }
+        private readonly System.Diagnostics.Stopwatch parkTimer = new();
+        public TimeSpan? FirstKeyAfterPark { get; private set; }
         public TaskCompletionSource ReportWritten { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool Disposed { get; private set; }
         public List<XiaoCommand> Commands { get; } = [];
@@ -401,9 +503,13 @@ internal static class XiaoConnectionChecks
             "JBI1"u8.CopyTo(state); state[4] = flags; state[5] = 1;
             Convert.FromHexString(Mismatch == "board" ? "0011223344556678" : BoardSerial).CopyTo(state, 6);
             state[14] = 1;
-            SHA256.HashData(HidKeyboardMap.Descriptor).CopyTo(state, 22);
+            if (Boot) state[5] = 0;
+            SHA256.HashData(Composite || Mismatch == "new-map-old-fw" ? HidKeyboardMap.XiaoDescriptor : HidKeyboardMap.Descriptor).CopyTo(state, 22);
             if (Mismatch == "descriptor") state[22] ^= 1;
-            state[55] = 1; state[56] = Mismatch == "firmware" ? (byte)9 : FirmwarePatch;
+            state[55] = Composite || Mismatch == "old-map-new-fw" ? (byte)2 : (byte)1;
+            // Composite boards report the current 0.2.2; "retired-0.2.0" is the withdrawn absolute-pointer build.
+            if (Mismatch == "retired-0.2.0") state[55] = 2;
+            state[56] = Mismatch == "firmware" ? (byte)9 : Mismatch == "retired-0.2.0" ? (byte)0 : Composite ? (byte)2 : FirmwarePatch;
             return state;
         }
         public async Task<int> ReadAsync(byte[] buffer, CancellationToken cancellation)
@@ -414,15 +520,23 @@ internal static class XiaoConnectionChecks
         {
             var request = XiaoProtocol.Decode(buffer.AsSpan(0, buffer.Length - 1)); session = request.Session;
             Commands.Add((XiaoCommand)request.Command);
+            if (request.Command == (byte)XiaoCommand.ParkPointer)
+            {
+                NonemptyPark |= request.Payload.Length != 0;
+                parkTimer.Restart();
+            }
+            if (request.Command == (byte)XiaoCommand.Report && parkTimer.IsRunning) FirstKeyAfterPark ??= parkTimer.Elapsed;
             if (DropArm && request.Command == (byte)XiaoCommand.Arm) return Task.CompletedTask;
             var response = (XiaoCommand)request.Command switch
             {
                 XiaoCommand.Arm when RejectArm => [(byte)XiaoResult.NotReady],
+                XiaoCommand.ParkPointer when RejectPark => [(byte)XiaoResult.NotReady],
                 XiaoCommand.ClearBond when FailClear => [(byte)XiaoResult.StorageFailed],
                 _ => new byte[] { 0 }.Concat(State()).ToArray()
             };
             var encoded = XiaoProtocol.Encode(new((byte)(request.Command | 0x80), session, request.Sequence, generation, response));
-            if ((HoldReport && request.Command == (byte)XiaoCommand.Report) || (HoldHello && request.Command == (byte)XiaoCommand.Hello))
+            if ((HoldReport && request.Command == (byte)XiaoCommand.Report) || (HoldHello && request.Command == (byte)XiaoCommand.Hello)
+                || (HoldPark && request.Command == (byte)XiaoCommand.ParkPointer))
             {
                 heldReply = encoded;
                 ReportWritten.TrySetResult();

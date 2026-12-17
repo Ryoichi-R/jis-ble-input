@@ -22,6 +22,7 @@ assert target.resolve().is_relative_to(root.resolve())
 rows = ["# name\twire including terminator\traw including CRC, or - for invalid"]
 for name, command, sequence, generation, payload in [
     ("hello", 1, 0, 0, b""),
+    ("park-pointer", 10, 2, 3, b""),
     ("lang1", 4, 0x12345678, 0x9ABCDEF0, bytes([1, 0, 0x90, 0, 0, 0, 0, 0])),
     ("release", 5, 2, 3, b""),
     ("maximum", 4, 0xFFFFFFFE, 0xFFFFFFFF, bytes(range(98))),

@@ -14,7 +14,8 @@ enum Command { Hello = 1,
                Disarm = 6,
                Ping = 7,
                PairingOpen = 8,
-               ClearBond = 9 };
+               ClearBond = 9,
+               ParkPointer = 10 };
 enum Result { Success,
               InvalidFrame,
               WrongSession,

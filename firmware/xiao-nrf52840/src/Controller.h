@@ -1,15 +1,23 @@
 #pragma once
 #include "Protocol.h"
 
-#define JBI_FIRMWARE_VERSION "0.1.2"
+#define JBI_FIRMWARE_VERSION "0.2.2"
 
 namespace jbi {
+// Pointer parking sends relative moves toward the top-left corner. Windows did
+// not apply a single absolute (0, 0) report over HID-over-GATT, while relative
+// mice are universally supported. The host clamps the pointer at the screen edge.
+constexpr uint32_t kParkTimeoutMs = 2400; // leave 600 ms for USB and application scheduling
+constexpr uint8_t kParkReports = 32;
+constexpr int16_t kParkStep = -4095; // logical minimum of the relative X/Y fields
+
 class Backend {
 public:
     virtual ~Backend() {}
     virtual void send(const Frame &frame) = 0;
     // 1: enqueued by SoftDevice, 0: resources temporarily full, -1: failed.
     virtual int notify(const uint8_t report[8]) = 0;
+    virtual int parkPointer(const uint8_t report[5]) = 0;
     virtual bool openPairing() = 0;
     virtual bool clearBond() = 0;
 };
@@ -25,6 +33,9 @@ class Controller {
     uint32_t lastActivity_ = 0;
     uint8_t status_[57] = {};
     bool armed_ = false;
+    bool canPark_ = false;
+    uint32_t parkStarted_ = 0;
+    uint8_t parkLeft_ = 0;
     bool pending_ = false;
     bool releaseNeeded_ = false;
     Frame job_ = {};
@@ -135,7 +146,7 @@ public:
             return;
         }
         ++expected_;
-        if (request.command < Status || request.command > ClearBond || (request.command == Report ? request.length != 8 : request.length != 0)) {
+        if (request.command < Status || request.command > ParkPointer || (request.command == Report ? request.length != 8 : request.length != 0)) {
             invalidate();
             hasSession_ = false;
             reply(request, InvalidFrame);
@@ -156,7 +167,7 @@ public:
             reply(request, !pending_ && !armed_ && !(status_[4] & 64) && backend_.openPairing() ? Success : Rejected);
             return;
         }
-        if (request.command == Report) {
+        if (request.command == Report || request.command == ParkPointer) {
             if (!ready() || (status_[4] & 32)) {
                 invalidate();
                 reply(request, NotReady);
@@ -171,6 +182,22 @@ public:
                 reply(request, Busy);
                 return;
             }
+            if (request.command == ParkPointer) {
+                if (!canPark_ || status_[5] != 1) {
+                    invalidate();
+                    reply(request, Rejected);
+                    return;
+                }
+                canPark_ = false;
+                // Never take mouse data from USB. Buttons up, fixed relative steps up and left.
+                const uint8_t low = uint8_t(uint16_t(kParkStep) & 0xff), high = uint8_t(uint16_t(kParkStep) >> 8);
+                uint8_t step[8] = {0, low, high, low, high};
+                parkStarted_ = now;
+                parkLeft_ = kParkReports;
+                queue(request, step, now);
+                return;
+            }
+            canPark_ = false;
             if (request.payload[1] != 0) {
                 invalidateSession();
                 reply(request, InvalidFrame);
@@ -190,6 +217,7 @@ public:
             return;
         }
         if (pending_) invalidate();
+        canPark_ = false;
         if (request.command == Disarm || request.command == ClearBond) armed_ = false;
         uint8_t zero[8] = {};
         if (!ready()) {
@@ -205,19 +233,26 @@ public:
             hasSession_ = false;
         }
         if (pending_) {
-            int result = ready() ? backend_.notify(report_) : -1;
+            int result = -1;
+            const bool parking = job_.command == ParkPointer;
+            const bool expired = parking && (uint32_t(now - parkStarted_) >= kParkTimeoutMs || uint32_t(now - jobStarted_) >= 500);
+            if (ready() && !expired) result = parking ? backend_.parkPointer(report_) : backend_.notify(report_);
             if (!result && uint32_t(now - jobStarted_) < 500) return;
+            if (result > 0 && job_.command == ParkPointer && --parkLeft_ > 0) {
+                jobStarted_ = now; // each step gets its own notification wait
+                return;
+            }
             Frame completed = job_;
             pending_ = false;
             if (result > 0) {
-                if (completed.command == Arm) armed_ = true;
+                if (completed.command == Arm) armed_ = canPark_ = true;
                 releaseNeeded_ = false;
                 const bool cleared = completed.command != ClearBond || backend_.clearBond();
                 reply(completed, cleared ? Success : StorageFailed);
             } else {
                 armed_ = false;
                 releaseNeeded_ = true;
-                reply(completed, NotificationFailed);
+                reply(completed, completed.command == ParkPointer ? NotReady : NotificationFailed);
             }
         } else if (releaseNeeded_ && ready()) {
             uint8_t zero[8] = {};

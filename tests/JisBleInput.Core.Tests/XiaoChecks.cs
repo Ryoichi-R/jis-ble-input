@@ -86,6 +86,24 @@ internal static class XiaoChecks
                     "lost ACK surfaces a communication timeout, closes the channel and never retries");
             }
         }
+        foreach (var (delay, succeeds) in new[] { (150, true), (400, false) })
+        {
+            using var channel = new FakeChannel { ParkDelayMilliseconds = delay };
+            using var client = new XiaoClient(channel, TimeSpan.FromMilliseconds(80));
+            await client.StartAsync(CancellationToken.None);
+            await client.RequestAsync(XiaoCommand.Arm, [], client.Generation, CancellationToken.None);
+            try
+            {
+                await client.RequestAsync(XiaoCommand.ParkPointer, [], client.Generation, CancellationToken.None);
+                check(succeeds && !channel.Disposed && XiaoClient.ParkPointerTimeoutFactor == 3,
+                    "pointer parking waits longer than other commands for its multi-step ACK");
+            }
+            catch (XiaoRequestTimeoutException)
+            {
+                check(!succeeds && channel.Disposed && channel.Commands.Count(command => command == XiaoCommand.ParkPointer) == 1,
+                    "pointer parking still times out once, without retrying, after its extended wait");
+            }
+        }
         using (var channel = new FakeChannel { DropArm = true })
         using (var client = new XiaoClient(channel))
         using (var caller = new CancellationTokenSource())
@@ -179,6 +197,8 @@ internal static class XiaoChecks
         }
         var preferences = new TransportPreferences();
         preferences.Validate();
+        check(System.Text.Json.JsonSerializer.Deserialize<TransportPreferences>("{}")!.AutoParkPointer,
+            "existing preferences retain automatic pointer movement");
         check(preferences.Method == ConnectionMethod.LocalBluetooth, "missing transport preferences preserve original Bluetooth mode");
         try { (preferences with { BoardHash = "invalid" }).Validate(); check(false, "bad board preference"); }
         catch (InvalidDataException) { check(true, "board preferences cannot contain arbitrary identifiers"); }
@@ -196,6 +216,7 @@ internal static class XiaoChecks
         public readonly List<XiaoCommand> Commands = [];
         public readonly List<uint> Sequences = [];
         public bool DropArm { get; init; }
+        public int ParkDelayMilliseconds { get; init; }
         public TaskCompletionSource ArmWritten { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool WrongSession { get; init; }
         public Func<XiaoCommand, byte[], byte[]>? TransformResponse { get; init; }
@@ -220,6 +241,14 @@ internal static class XiaoChecks
             state[56] = 1;
             state = TransformResponse?.Invoke((XiaoCommand)request.Command, state) ?? state;
             var response = XiaoProtocol.Encode(new((byte)(request.Command | 0x80), WrongSession ? Guid.NewGuid() : request.Session, request.Sequence, 4, state));
+            if (ParkDelayMilliseconds > 0 && request.Command == (byte)XiaoCommand.ParkPointer)
+            {
+                _ = Task.Delay(ParkDelayMilliseconds).ContinueWith(_ =>
+                {
+                    foreach (var chunk in response.Chunk(3)) incoming.Writer.TryWrite(chunk);
+                }, TaskScheduler.Default);
+                return Task.CompletedTask;
+            }
             foreach (var chunk in response.Chunk(3)) incoming.Writer.TryWrite(chunk);
             return Task.CompletedTask;
         }

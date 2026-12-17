@@ -75,7 +75,7 @@ public sealed class InputSettings
         ["ゆっくり（0.12秒/文字）", "高速（0.08秒/文字）", "最速（0.05秒/文字）"];
     private static readonly (string Label, JapaneseSpeed Speed)[] XiaoJapaneseSpeeds =
     [
-        ("遅め（約240 ms/文字）", JapaneseSpeed.XiaoSlow),
+        ("遅め（約600 ms/文字）", JapaneseSpeed.XiaoSlow),
         ("標準（約205 ms/文字）", JapaneseSpeed.XiaoStandard),
         ("最速（約175 ms/文字）", JapaneseSpeed.XiaoFastest)
     ];

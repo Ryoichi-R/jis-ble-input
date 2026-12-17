@@ -86,6 +86,29 @@ if (OperatingSystem.IsWindows())
         "The real Windows trial timer preserves the full report sequence including F18 and final release");
     foreach (var sample in measured)
         Console.WriteLine($"TIMING: {sample.Speed} {sample.MillisecondsPerCharacter:F1} ms/character (no Bluetooth)");
+    // XIAO Japanese presets with the real Windows timer and no USB/BLE round trip.
+    var xiaoTarget = new SendTarget("synthetic-xiao", 1);
+    var xiaoTiming = new List<(JapaneseSpeed Speed, double MillisecondsPerCharacter)>();
+    const string xiaoTimingText = "日本語の入力速度を測ります。橋・箸・端ABC！";
+    foreach (var speed in new[] { JapaneseSpeed.XiaoSlow, JapaneseSpeed.XiaoStandard, JapaneseSpeed.XiaoFastest })
+    {
+        var xiaoSender = new StagedSender(new FakeTransport(xiaoTarget));
+        var timer = new Stopwatch();
+        xiaoSender.Progress += (count, _) =>
+        {
+            if (count == 1) timer.Start();
+        };
+        await xiaoSender.SendAsync(xiaoTimingText, xiaoTarget, options: new SendOptions(Speed: speed));
+        timer.Stop();
+        Check(xiaoSender.State == SendState.KeysSent && xiaoSender.ProcessedCharacters == xiaoTimingText.Length,
+            $"The Windows timer completes a full XIAO Japanese send at {speed}");
+        xiaoTiming.Add((speed, timer.Elapsed.TotalMilliseconds / (xiaoTimingText.Length - 1)));
+    }
+    Check(xiaoTiming[0].MillisecondsPerCharacter > xiaoTiming[1].MillisecondsPerCharacter
+        && xiaoTiming[0].MillisecondsPerCharacter < 1100,
+        "XIAO slow stays slower than standard and well below the 1.10 s built-in Bluetooth standard");
+    foreach (var sample in xiaoTiming)
+        Console.WriteLine($"TIMING: {sample.Speed} {sample.MillisecondsPerCharacter:F1} ms/character (no USB/BLE)");
 }
 var macAbortTransport = new FakeTransport(macTarget);
 using (var abort = new CancellationTokenSource())
@@ -679,7 +702,13 @@ await quickSender.SendAsync("A橋\r\n日本。", destination, allowLineBreaks: t
 Check(quickReceiver.Output == "A橋\r\n日本。" && quickSender.ProgressInfo.ActiveElapsed == TimeSpan.FromSeconds(4.85),
     "quick Japanese uses unchanged conversion and newline semantics through the sender");
 
-foreach (var (speed, milliseconds, conversionWait) in new[] { (JapaneseSpeed.XiaoSlow, 100, 15),
+Check(ImeKeyEncoder.EncodePreparation(JapaneseSpeed.XiaoSlow).Select(step => step.DelayMilliseconds).SequenceEqual(new[] { 10, 60, 10, 100 })
+    && ImeKeyEncoder.EncodePreparation(JapaneseSpeed.XiaoSlow).Select(step => step.Stroke).SequenceEqual(ImeKeyEncoder.EncodePreparation().Select(step => step.Stroke)),
+    "XIAO slow keeps the IME mode settle waits of the built-in Faster preset with short key holds");
+Check(ImeKeyEncoder.EncodeCharacter('橋', JapaneseSpeed.XiaoSlow).Sum(step => step.DelayMilliseconds) * 2
+        < ImeKeyEncoder.EncodeCharacter('橋').Sum(step => step.DelayMilliseconds),
+    "XIAO slow waits less than half of the built-in Bluetooth standard per character");
+foreach (var (speed, milliseconds, conversionWait) in new[] { (JapaneseSpeed.XiaoSlow, 480, 150),
     (JapaneseSpeed.XiaoStandard, 50, 15), (JapaneseSpeed.XiaoFastest, 25, 6) })
 {
     const string text = "橋・箸・端 ABC！\r\n\r\n橋\r\n";
@@ -693,6 +722,11 @@ foreach (var (speed, milliseconds, conversionWait) in new[] { (JapaneseSpeed.Xia
             $"{speed} has the advertised fixed wait and keeps the same IME key sequence");
         Check(steps.All(step => step.DelayMilliseconds > 0) && steps[13].DelayMilliseconds == conversionWait,
             $"{speed} keeps a positive wait after each report and the selected F5 conversion wait");
+        if (speed == JapaneseSpeed.XiaoSlow)
+            Check(steps[11].DelayMilliseconds == 25 && steps[15].DelayMilliseconds == 70
+                && new[] { 0, 2, 12, 14 }.All(index => steps[index].DelayMilliseconds == 10)
+                && Enumerable.Range(4, 7).All(index => steps[index].DelayMilliseconds == 5),
+                "XIAO slow settles the last digit before F5, waits after committing, and keeps short key holds");
     }
     var receiver = new Receiver(InputMode.Off) { IgnoreLang1 = true, DriftOnCommit = true, LineEnding = "\r\n" };
     var trialClock = new ManualClock();

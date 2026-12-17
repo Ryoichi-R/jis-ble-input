@@ -61,6 +61,13 @@ internal sealed class MainWindow : Window
     private CancellationTokenSource? transferCancellation;
     private readonly ComboBox connectionMethod = new() { Name = "ConnectionMethod", MinHeight = 30 };
     private readonly ComboBox usbPorts = new() { Name = "XiaoPorts", DisplayMemberPath = "Display", MinHeight = 30 };
+    private readonly CheckBox autoPark = new()
+    {
+        Name = "XiaoAutoPark", Content = "送信前にポインターを左上へ自動移動する",
+        ToolTip = "FW 0.2.1・0.2.2用。オフにするとマウスが認識されなくてもキーを送信できます。",
+        Margin = new Thickness(0, 8, 0, 8)
+    };
+    private TaskCompletionSource? pointerStop;
     private readonly Button clearXiaoBond = Button("基板の登録を解除");
     private bool updatingTransport;
     private bool preparingTransfer;
@@ -189,6 +196,7 @@ internal sealed class MainWindow : Window
             connectionPreferences = new(AutoReconnect: false);
             message.Text = "前回の接続設定を読み込めませんでした。接続先を選び直してください。";
         }
+        autoPark.IsChecked = transportPreferences.AutoParkPointer;
         autoReconnect.IsChecked = connectionPreferences.AutoReconnect;
         inputStore = new InputPreferencesStore(Path.Combine(preferencesRoot, "input-preferences.json"));
         try { inputSettings.Restore(inputStore.Load()); }
@@ -282,7 +290,6 @@ internal sealed class MainWindow : Window
         resume.Name = "ResumeButton";
         pause.Name = "PauseButton";
         stop.Name = "StopButton";
-        send.ToolTip = "文章全体を送信（Ctrl+Enter）";
         clearDraft.ToolTip = "本文欄の文字を消去";
         pasteDraft.ToolTip = "クリップボードの文字を本文欄に貼り付け";
         resume.ToolTip = "続きから送信（Ctrl+Enter）";
@@ -443,6 +450,8 @@ internal sealed class MainWindow : Window
             UpdateButtons();
         };
         if (xiaoAvailable) autoReconnect.ToolTip = "XIAO方式では、USB通信が切れたときの自動再接続にも使います。";
+        autoPark.Checked += (_, _) => SetAutoPark(true);
+        autoPark.Unchecked += (_, _) => SetAutoPark(false);
         autoReconnect.Checked += (_, _) => SetAutoReconnect(true);
         autoReconnect.Unchecked += (_, _) => SetAutoReconnect(false);
         connectionMethod.SelectionChanged += async (_, _) => { if (!updatingTransport) await ChangeConnectionMethodAsync(); };
@@ -541,7 +550,15 @@ internal sealed class MainWindow : Window
     private void RequestXiaoStop()
     {
         stoppingTransfer = true;
+        pointerStop?.TrySetResult();
         sender.Cancel(finishCurrentWrite: true);
+    }
+
+    private void SetAutoPark(bool enabled)
+    {
+        transportPreferences = transportPreferences with { AutoParkPointer = enabled };
+        SaveTransportPreferences();
+        UpdateMode();
     }
 
     private void SaveTransportPreferences()
@@ -656,6 +673,7 @@ internal sealed class MainWindow : Window
         if (xiaoAvailable)
         {
             panel.Children.Add(Choice("USB接続したXIAO Sense", usbPorts));
+            panel.Children.Add(autoPark);
             panel.Children.Add(clearXiaoBond);
         }
         var connectionButtons = new WrapPanel();
@@ -909,6 +927,13 @@ internal sealed class MainWindow : Window
         var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         operation = completed.Task;
         UpdateButtons();
+        async Task DisarmAsync()
+        {
+            using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await bluetooth.EndSendAsync(destination, cleanup.Token);
+        }
+
+        Task? earlyDisarm = null;
         var attemptedBegin = false;
         try
         {
@@ -919,6 +944,26 @@ internal sealed class MainWindow : Window
                 if (!bluetooth.IsReady(destination)) throw new InvalidOperationException("接続先を確認してください。");
                 attemptedBegin = true;
                 await bluetooth.BeginSendAsync(destination, cancellation.Token);
+                if (!prepareOnly && !stoppingTransfer && transportPreferences.AutoParkPointer
+                    && bluetooth is XiaoSerialKeyboard { SupportsPointerParking: true } xiao)
+                {
+                    cancellation.Token.ThrowIfCancellationRequested();
+                    var stopSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    pointerStop = stopSignal;
+                    try
+                    {
+                        var movement = xiao.ParkPointerAsync(destination, cancellation.Token);
+                        await Task.WhenAny(movement, stopSignal.Task);
+                        // DISARM interrupts a pending movement. Drain both replies to retain the USB session.
+                        if (stoppingTransfer && !movement.IsCompleted && xiao.IsReady(destination))
+                            earlyDisarm = DisarmAsync();
+                        try { await movement; }
+                        catch (IOException) when (earlyDisarm is not null && xiao.IsReady(destination)) { }
+                        if (!stoppingTransfer)
+                            await Task.WhenAny(Task.Delay(300, cancellation.Token), stopSignal.Task);
+                    }
+                    finally { pointerStop = null; }
+                }
             }
             cancellation.Token.ThrowIfCancellationRequested();
             if (stoppingTransfer)
@@ -959,8 +1004,7 @@ internal sealed class MainWindow : Window
         {
             if (attemptedBegin)
             {
-                using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                try { await bluetooth.EndSendAsync(destination, cleanup.Token); }
+                try { await (earlyDisarm ?? DisarmAsync()); }
                 catch { message.Text += " XIAOの停止・解放は未確認です。受信側のキー状態を確認してください。"; }
             }
             // A validation/start failure has no new release result. In
@@ -1027,14 +1071,21 @@ internal sealed class MainWindow : Window
         var description = useMac
             ? $"Mac（Unicode Hex Input） / {speedLabels[macJapaneseSpeedIndex]}"
             : experimental ? speedLabels[^1] : inputSettings.Describe(useXiao);
+        var xiaoJapanese = useXiao && inputSettings.Mode == TextInputMode.Japanese;
+        var pointerTip = transportPreferences.AutoParkPointer
+            ? "FW 0.2.1・0.2.2では送信前にマウスポインターを左上へ寄せます。0.1.xでは手動で移動してください。"
+            : "自動移動はオフです。必要に応じて手動でポインターを画面端へ移してください。";
+        send.ToolTip = useXiao ? $"文章全体を送信（Ctrl+Enter）\n{pointerTip}" : "文章全体を送信（Ctrl+Enter）";
         modeHelp.Text = useMac
             ? $"現在の設定: {description}。数値は1文字あたりのキー間隔の設定値の合計です。Windowsの待機精度・Bluetooth通信・F18の切り替えで実際の送信にはさらに時間がかかります。"
             : experimental
             ? $"現在の設定: {description}。数値はキー間隔の設定値です。Windowsの待機精度と通信で実際の送信にはさらに時間がかかります。終了すると保存済みの速度に戻ります。"
+            : xiaoJapanese && inputSettings.Capture(useXiao: true).Speed == JapaneseSpeed.XiaoSlow
+            ? $"現在の設定: {description}。安定優先で、F5の変換後に150 ms、確定後に70 ms待ちます。速度は模擬通信での目安です。USB・BLEの待ち時間は別途加わります。{pointerTip}"
             : useXiao
             ? $"現在の設定: {description}。速度は模擬通信での目安です。USB・BLEの待ち時間は別途加わります。"
             : $"現在の設定: {description}。通信の待ち時間は別途加わります。";
-        inputSpeed.ToolTip = useMac || experimental ? modeHelp.Text : description;
+        inputSpeed.ToolTip = useMac || experimental || xiaoJapanese ? modeHelp.Text : description;
         UpdateButtons();
     }
 
@@ -1080,7 +1131,8 @@ internal sealed class MainWindow : Window
         settings.IsEnabled = !closing;
         connectionMethod.IsEnabled = xiaoAvailable && !closing && !working;
         usbPorts.IsEnabled = !closing && !working && !bluetooth.IsStarted;
-        usbPorts.Visibility = clearXiaoBond.Visibility = bluetooth.UsesLocalBluetooth ? Visibility.Collapsed : Visibility.Visible;
+        autoPark.IsEnabled = !closing && !working;
+        autoPark.Visibility = usbPorts.Visibility = clearXiaoBond.Visibility = bluetooth.UsesLocalBluetooth ? Visibility.Collapsed : Visibility.Visible;
         clearXiaoBond.IsEnabled = !closing && !working && bluetooth.IsStarted;
         start.IsEnabled = !closing && !working;
         retryBluetooth.IsEnabled = !closing && !working;

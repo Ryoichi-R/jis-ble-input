@@ -39,11 +39,13 @@ class JisHid : public BLEHidGeneric {
     }
 
 public:
-    JisHid() : BLEHidGeneric(1, 1, 0) {}
+    JisHid() : BLEHidGeneric(2, 1, 0) {}
     err_t begin() {
-        static uint16_t inputLength[] = {8};
+        static uint16_t inputLength[] = {8, 5};
         static uint16_t outputLength[] = {1};
         enableKeyboard(true);
+        // Bluefruit's enableMouse only adds a relative Boot Mouse characteristic.
+        // The relative mouse is input report 2 in Report Protocol only.
         enableMouse(false);
         setReportMap(kHidDescriptor, sizeof(kHidDescriptor));
         setReportLen(inputLength, outputLength);
@@ -61,7 +63,17 @@ public:
         uint16_t handle = connectionHandle;
         if (handle == BLE_CONN_HANDLE_INVALID || !subscribed(handle) || suspended) return -1;
         BLECharacteristic *characteristic = isBootMode() ? _chr_boot_keyboard_input : &_chr_inputs[0];
-        uint16_t length = 8;
+        return enqueue(handle, characteristic, report, 8);
+    }
+    int parkPointer(const uint8_t report[5]) {
+        uint16_t handle = connectionHandle;
+        if (handle == BLE_CONN_HANDLE_INVALID || !securedConnection || !registered || suspended || isBootMode() ||
+            !subscribed(handle) || !_chr_inputs[1].notifyEnabled(handle)) return -1;
+        return enqueue(handle, &_chr_inputs[1], report, 5);
+    }
+
+private:
+    int enqueue(uint16_t handle, BLECharacteristic *characteristic, const uint8_t *report, uint16_t length) {
         ble_gatts_hvx_params_t parameters = {};
         parameters.handle = characteristic->handles().value_handle;
         parameters.type = BLE_GATT_HVX_NOTIFICATION;
@@ -72,7 +84,7 @@ public:
         uint32_t result = sd_ble_gatts_hvx(handle, &parameters);
         if (result == NRF_ERROR_RESOURCES) return 0;
         if (result == NRF_SUCCESS) {
-            characteristic->write(report, 8);
+            characteristic->write(report, length);
             return 1;
         }
         return -1;
@@ -115,6 +127,7 @@ public:
         }
     }
     int notify(const uint8_t report[8]) { return hid.tryNotify(report); }
+    int parkPointer(const uint8_t report[5]) { return hid.parkPointer(report); }
     bool openPairing() {
         if (registered) return false;
         pairingStarted = millis();

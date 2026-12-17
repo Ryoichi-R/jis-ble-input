@@ -19,6 +19,7 @@ class FakeBackend : public Backend {
 public:
     std::vector<Frame> responses;
     std::vector<std::vector<uint8_t>> reports;
+    std::vector<std::vector<uint8_t>> mouse;
     int result = 1;
     bool pair = false;
     bool cleared = false;
@@ -26,6 +27,10 @@ public:
     void send(const Frame &frame) { responses.push_back(frame); }
     int notify(const uint8_t report[8]) {
         if (result > 0) reports.push_back(std::vector<uint8_t>(report, report + 8));
+        return result;
+    }
+    int parkPointer(const uint8_t report[5]) {
+        if (result > 0) mouse.push_back(std::vector<uint8_t>(report, report + 5));
         return result;
     }
     bool openPairing() {
@@ -75,7 +80,7 @@ int main(int argc, char **argv) {
         }
         ++fixtureCount;
     }
-    check(fixtureCount == 10, "all shared fixtures executed");
+    check(fixtureCount == 12, "all shared fixtures executed");
     check(crc(reinterpret_cast<const uint8_t *>("123456789"), 9) == 0x29b1, "CRC independent standard check value");
     for (int value = 0; value < 256; ++value) {
         Frame frame = request(Report, 0x12345678, 0x9abcdef0);
@@ -114,6 +119,112 @@ int main(int argc, char **argv) {
     FakeBackend io;
     Controller device(io);
     uint8_t peer[8] = {1};
+    {
+        FakeBackend mouseIo;
+        Controller unit(mouseIo);
+        unit.setState(7 | 64, 1, peer);
+        unit.handle(hello, 0);
+        unit.tick(0, true);
+        uint32_t seq = 1;
+        auto run = [&](uint8_t cmd) {
+            size_t before = mouseIo.responses.size();
+            unit.handle(request(cmd, seq++, unit.generation()), 1);
+            for (int i = 0; i < 100 && mouseIo.responses.size() == before; ++i) unit.tick(1, true);
+            return mouseIo.responses.back().payload[0];
+        };
+        const std::vector<uint8_t> step = {0, 0x01, 0xf0, 0x01, 0xf0};
+        auto allSteps = [&]() {
+            for (const auto &report : mouseIo.mouse)
+                if (report != step) return false;
+            return true;
+        };
+        check(ParkPointer == 10 && run(ParkPointer) == NotArmed && mouseIo.mouse.empty(), "unarmed positioning rejected");
+        check(run(Arm) == Success && mouseIo.mouse.empty(), "ARM alone does not move pointer");
+        size_t keyboardCount = mouseIo.reports.size();
+        check(run(ParkPointer) == Success && unit.armed() && mouseIo.reports.size() == keyboardCount, "positioning is a separate mouse input");
+        check(kParkReports == 32 && kParkStep == -4095 && mouseIo.mouse.size() == kParkReports && allSteps(),
+              "no buttons and a fixed series of relative steps up and left");
+        check(uint32_t(-kParkStep) * kParkReports / 32 >= 3840, "nominal displacement at assumed 1/32 scaling (no host acceleration or screen model)");
+        check(run(ParkPointer) == Rejected && !unit.armed() && mouseIo.mouse.size() == kParkReports, "only one positioning per ARM");
+        run(Arm);
+        Frame firstKey = request(Report, seq++, unit.generation());
+        firstKey.length = 8;
+        firstKey.payload[2] = 4;
+        unit.handle(firstKey, 1);
+        unit.tick(1, true);
+        check(run(ParkPointer) == Rejected && mouseIo.mouse.size() == kParkReports, "no positioning after first key");
+        run(Arm);
+        size_t responses = mouseIo.responses.size();
+        unit.handle(request(ParkPointer, seq++, unit.generation()), 2);
+        for (int i = 0; i < 5; ++i) unit.tick(2, true);
+        check(mouseIo.responses.size() == responses && unit.armed(), "no reply until every step is queued");
+        mouseIo.result = 0;
+        unit.tick(3, true);
+        unit.tick(400, true);
+        check(mouseIo.responses.size() == responses && mouseIo.mouse.size() == kParkReports + 5, "full notification queue retries the same step");
+        mouseIo.result = 1;
+        for (int i = 0; i < 100 && mouseIo.responses.size() == responses; ++i) unit.tick(450, true);
+        check(mouseIo.responses.back().payload[0] == Success && mouseIo.mouse.size() == 2 * kParkReports && allSteps(),
+              "each step gets its own wait and the reply follows the last step");
+        run(Arm);
+        responses = mouseIo.responses.size();
+        unit.handle(request(ParkPointer, seq++, unit.generation()), 900);
+        for (int i = 0; i < 3; ++i) unit.tick(900, true);
+        mouseIo.result = -1;
+        unit.tick(901, true);
+        mouseIo.result = 1;
+        check(mouseIo.responses.size() == responses + 1 && mouseIo.responses.back().payload[0] == NotReady && !unit.armed() && mouseIo.mouse.size() == 2 * kParkReports + 3, "a failed step stops the series and revokes ARM");
+        const size_t parked = mouseIo.mouse.size();
+        run(Arm);
+        mouseIo.result = 0;
+        unit.handle(request(ParkPointer, seq++, unit.generation()), 10);
+        unit.tick(12, true);
+        unit.handle(request(Disarm, seq++, unit.generation()), 13);
+        mouseIo.result = 1;
+        unit.tick(14, true);
+        check(!unit.armed() && mouseIo.mouse.size() == parked, "stop revokes waiting pointer job");
+        run(Arm);
+        mouseIo.result = -1;
+        check(run(ParkPointer) == NotReady && !unit.armed(), "missing mouse subscription revokes ARM");
+        mouseIo.result = 1;
+        unit.setState(7 | 64, 0, peer);
+        run(Arm);
+        check(run(ParkPointer) == Rejected && mouseIo.mouse.size() == parked, "no mouse report in boot mode");
+        unit.setState(7 | 64, 1, peer);
+        run(Arm);
+        unit.handle(request(ParkPointer, seq++, unit.generation()), 30);
+        unit.setState(0, 1, peer);
+        unit.tick(31, true);
+        check(!unit.armed() && mouseIo.mouse.size() == parked, "disconnect prevents delayed movement");
+        unit.setState(7 | 64, 1, peer);
+        run(Arm);
+        unit.handle(request(ParkPointer, seq++, unit.generation()), 100);
+        unit.tick(600, true);
+        check(mouseIo.responses.back().payload[0] == NotReady && !unit.armed() && mouseIo.mouse.size() == parked, "expired step cannot enqueue");
+        run(Arm);
+        unit.handle(request(ParkPointer, seq++, unit.generation()), 100);
+        for (uint32_t now = 500; now < 2500; now += 400) {
+            unit.handle(request(Ping, seq++, unit.generation()), now);
+            unit.tick(now, true);
+        }
+        check(unit.armed() && mouseIo.mouse.size() == parked + 5, "slow steps remain pending before total deadline");
+        unit.tick(2500, true);
+        check(mouseIo.responses.back().payload[0] == NotReady && !unit.armed() && mouseIo.mouse.size() == parked + 5, "PING cannot extend movement deadline");
+        run(Arm);
+        unit.handle(request(ParkPointer, seq++, unit.generation()), 10);
+        unit.tick(11, true);
+        unit.handle(request(Disarm, seq++, unit.generation()), 12);
+        check(mouseIo.responses.back().payload[0] == Rejected && !unit.armed(), "DISARM rejects an in-flight move");
+        for (uint32_t now = 13; now < 60; ++now) unit.tick(now, true);
+        check(mouseIo.mouse.size() == parked + 6 && mouseIo.responses.back().payload[0] == Success, "DISARM discards all remaining steps");
+        run(Arm);
+        Frame invalidPark = request(ParkPointer, seq++, unit.generation());
+        invalidPark.length = 5;
+        invalidPark.payload[0] = 1;
+        unit.handle(invalidPark, 32);
+        unit.tick(33, true);
+        check(mouseIo.responses.back().payload[0] == InvalidFrame && !unit.armed() && mouseIo.mouse.size() == parked + 6, "no arbitrary mouse payloads");
+    }
     uint8_t identity[8] = {2};
     uint8_t digest[32] = {3};
     device.identity(identity, digest);

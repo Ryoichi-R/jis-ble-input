@@ -2,6 +2,8 @@
 
 ## 未完了
 
+- [ ] JBI-XIAO-POINTER-20261217 — trigger: アプリ1.23.0を起動してFW 0.2.2を書き込み、受信PCで登録し直したとき; deadline: 2026-12-31（確認機会がなければ状況だけ更新）; scope: firmware/xiao-nrf52840/src/Controller.h の kParkReports・kParkStep と src/JisBleInput.App/HidKeyboardMap.cs の相対移動マウス定義。FW 0.2.0の絶対座標(0, 0)は受信Windowsでポインターが動かなかった（利用者報告、2026-12-17）。0.2.2の自動移動オフでキーだけが送られるか、オンで停止時に未投入分が破棄されるか、相対移動で左上の隅へ届くか、Windowsのポインター速度・「ポインターの精度を高める」の設定差、複数画面、Macで確認する。届かない場合は回数か1回の移動量を見直す。「遅め」（約600 ms/文字）でWordとブラウザーに4桁のコードが残らないかも確認する。[検証記録](VALIDATION.md)。
+
 - [ ] JBI-XIAO-SPEED-20261112 — trigger: 実機で入力の一致を測れる機会に、XIAO方式の速度を上げたいとき; deadline: 2026-12-12（測定機会がなければ状況だけ更新）; scope: firmware/xiao-nrf52840/xiao-nrf52840.ino の接続間隔と src/JisBleInput.Core/ImeKeyEncoder.cs のキー手順。XIAOの日本語3段階は表示上約240・205・175 ms/文字で差が小さい。1文字16回のキー状態送信に対し、タイマー粒度とBLE接続間隔（11.25〜15ms）が下限になっているとみられる（推測、実機未測定）。候補は接続間隔の7.5msへの短縮と、文字ごとのIME再設定を省く速度項目の追加。どちらも受信側の入力一致を実機で確認してから採用する。[検証記録](VALIDATION.md)。
 
 - [ ] JBI-XIAO-ACCEPT-20261112 — trigger: アプリ1.15.0・FW 0.1.2を実機で使い始めるとき; deadline: 2026-11-30（確認機会がなければ状況だけ更新）; scope: src/JisBleInput.App/MainWindow.cs、src/JisBleInput.Core/StagedSender.cs、firmware/xiao-nrf52840/。USB抜き差し・スリープ復帰後の自動再接続、接続の一時断後の送信先復帰、画面操作中の送信でキーリピートが出ないこと、FW 0.1.2の書き込みと登録・再起動後の登録維持を実機で確認する。FW側の長押し自動解放は未実装。[検証記録](VALIDATION.md)。

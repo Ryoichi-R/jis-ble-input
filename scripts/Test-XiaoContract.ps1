@@ -11,7 +11,10 @@ $firmware = [IO.File]::ReadAllText((Join-Path $projectRoot 'firmware/xiao-nrf528
 function Get-HexBytes([string]$Text) {
     return [byte[]]@([regex]::Matches($Text, '0x([0-9a-fA-F]{2})\b') | ForEach-Object { [Convert]::ToByte($_.Groups[1].Value, 16) })
 }
-$appBytes = Get-HexBytes ($app -split 'Descriptor\s*=>|Descriptor\s*=')[1]
+$keyboard = Get-HexBytes ([regex]::Match($app, 'byte\[\] Descriptor\s*=\s*\[([^\]]+)\]').Groups[1].Value)
+if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($keyboard)) -ne '6E1849E6B93E3C2ED1F8361ADBE2BD63AA307DD24738C894573AC0284DA242B3') { throw 'LEGACY_KEYBOARD_DESCRIPTOR_MISMATCH' }
+$mouse = Get-HexBytes ([regex]::Match($app, 'XiaoDescriptor\s*=\s*\[\s*\.\. Descriptor,([^\]]+)\]').Groups[1].Value)
+$appBytes = [byte[]]($keyboard + $mouse)
 $fwDescriptor = Get-HexBytes ([regex]::Match($firmware, 'kHidDescriptor\[\]\s*=\s*\{([^}]+)\}').Groups[1].Value)
 $fwHash = Get-HexBytes ([regex]::Match($firmware, 'kDescriptorHash\[\]\s*=\s*\{([^}]+)\}').Groups[1].Value)
 if ([Convert]::ToHexString($appBytes) -ne $hex.ToUpperInvariant() -or [Convert]::ToHexString($fwDescriptor) -ne $hex.ToUpperInvariant()) { throw 'HID_DESCRIPTOR_MISMATCH' }

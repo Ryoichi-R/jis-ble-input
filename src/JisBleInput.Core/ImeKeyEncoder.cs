@@ -90,17 +90,21 @@ public static class ImeKeyEncoder
             int[] slowerDelays = [50, 70, 50, 130, 25, 25, 25, 25, 25, 25, 25, 25, 50, 200, 50, 100];
             return steps.Select((step, index) => step with { DelayMilliseconds = slowerDelays[index] }).ToArray();
         }
-        // XIAO presets use shorter key holds and IME settling waits.
-        var (keyDelay, digitDelay, imeOn, hiragana, convert, commit) = speed switch
+        // XIAO acknowledges a queued HID report, not completion of the receiver's
+        // IME conversion. Its slow preset keeps the IME settling waits of the
+        // built-in Bluetooth "Faster" preset (mode, F5 conversion, commit) and
+        // the 25 ms settle before F5, but uses short key holds like the other
+        // XIAO presets. The two faster XIAO presets keep their 1.13.1 waits.
+        var (keyDelay, digitDelay, lastDigit, imeOn, hiragana, convert, commit) = speed switch
         {
-            JapaneseSpeed.Faster => (40, 20, 60, 100, 150, 70),
-            JapaneseSpeed.XiaoSlow => (10, 5, 1, 1, 15, 3),
-            JapaneseSpeed.XiaoStandard => (4, 2, 1, 1, 15, 1),
-            JapaneseSpeed.XiaoFastest => (2, 1, 1, 1, 6, 1),
+            JapaneseSpeed.Faster => (40, 20, 20, 60, 100, 150, 70),
+            JapaneseSpeed.XiaoSlow => (10, 5, 25, 60, 100, 150, 70),
+            JapaneseSpeed.XiaoStandard => (4, 2, 2, 1, 1, 15, 1),
+            JapaneseSpeed.XiaoFastest => (2, 1, 1, 1, 1, 6, 1),
             _ => throw new ArgumentException("日本語入力の速度を確認してください。")
         };
         int[] delays = [keyDelay, imeOn, keyDelay, hiragana,
-            digitDelay, digitDelay, digitDelay, digitDelay, digitDelay, digitDelay, digitDelay, digitDelay,
+            digitDelay, digitDelay, digitDelay, digitDelay, digitDelay, digitDelay, digitDelay, lastDigit,
             keyDelay, convert, keyDelay, commit];
         return steps.Select((step, index) => step with { DelayMilliseconds = delays[index] }).ToArray();
     }

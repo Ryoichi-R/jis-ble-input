@@ -52,6 +52,7 @@ internal sealed class XiaoSerialKeyboard : IKeyboardConnection
     public event Action? Changed;
     public event Action<string>? Status;
     public bool UsesLocalBluetooth => false;
+    public bool SupportsPointerParking => client?.Current?.SupportsPointerParking == true;
     public bool IsStarted { get { lock (sync) return started; } }
     public bool HasConnectedHost => client?.Current is { } current && (current.Flags & 1) != 0;
     public bool? CapsLock => client?.Current?.CapsLock;
@@ -103,8 +104,9 @@ internal sealed class XiaoSerialKeyboard : IKeyboardConnection
             {
                 await next.StartAsync(cancellation);
                 var state = next.Current!;
+                var descriptor = state.SupportsPointerParking ? HidKeyboardMap.XiaoDescriptor : HidKeyboardMap.Descriptor;
                 if (!string.Equals(state.Board, device.Serial, StringComparison.OrdinalIgnoreCase)
-                    || !state.FirmwareSupported || !state.DescriptorHash.SequenceEqual(SHA256.HashData(HidKeyboardMap.Descriptor)))
+                    || !state.FirmwareSupported || !state.DescriptorHash.SequenceEqual(SHA256.HashData(descriptor)))
                     throw new InvalidDataException("基板識別・FW版・キー定義が対応していません。送信を開始しません。");
                 lock (sync)
                 {
@@ -148,6 +150,13 @@ internal sealed class XiaoSerialKeyboard : IKeyboardConnection
     {
         var link = Validate(target, false);
         return link.Link.RequestAsync(XiaoCommand.Arm, [], link.Generation, cancellation);
+    }
+    public Task ParkPointerAsync(SendTarget target, CancellationToken cancellation)
+    {
+        var link = Validate(target, false);
+        if (link.Link.Current is not { SupportsPointerParking: true, Mode: 1 })
+            throw new InvalidOperationException("ポインター移動にはXIAO FW 0.2.1または0.2.2のReportモードが必要です。設定で自動移動をオフにできます。");
+        return link.Link.RequestAsync(XiaoCommand.ParkPointer, [], link.Generation, cancellation);
     }
     public Task EndSendAsync(SendTarget target, CancellationToken cancellation)
     {

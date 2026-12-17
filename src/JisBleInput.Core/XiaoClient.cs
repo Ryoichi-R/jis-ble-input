@@ -17,8 +17,10 @@ public sealed record XiaoStatus(byte Flags, byte Mode, byte[] BoardId, byte[] Pe
 {
     public const int Length = 57;
     // Firmware versions this app has been verified against. Test-XiaoContract.ps1 requires the current firmware here.
-    public static readonly IReadOnlyList<string> SupportedFirmware = ["0.1.0", "0.1.1", "0.1.2"];
+    // 0.2.0 (unreleased absolute-pointer build) is retired: Windows did not move the pointer with it.
+    public static readonly IReadOnlyList<string> SupportedFirmware = ["0.1.0", "0.1.1", "0.1.2", "0.2.1", "0.2.2"];
     public bool FirmwareSupported => SupportedFirmware.Contains(Firmware);
+    public bool SupportsPointerParking => Firmware is "0.2.1" or "0.2.2";
     public bool Ready => (Flags & 15) == 7;
     public bool? CapsLock => (Flags & 16) == 0 ? null : (Flags & 32) != 0;
     public bool Bonded => (Flags & 64) != 0;
@@ -55,6 +57,8 @@ public sealed class XiaoClient : IDisposable
     public event Action? Changed;
     public event Action? Faulted;
 
+    public const int ParkPointerTimeoutFactor = 3;
+
     public XiaoClient(IXiaoChannel channel, TimeSpan? timeout = null)
     {
         this.channel = channel;
@@ -71,7 +75,9 @@ public sealed class XiaoClient : IDisposable
 
     public async Task RequestAsync(XiaoCommand command, byte[] payload, uint generation, CancellationToken cancellation)
     {
-        using var requestTimeout = new CancellationTokenSource(timeout);
+        // FW 0.2.1/0.2.2 acknowledges PARK_POINTER after queueing 32 BLE notifications,
+        // about one per connection event. PINGs keep the session alive meanwhile.
+        using var requestTimeout = new CancellationTokenSource(command == XiaoCommand.ParkPointer ? timeout * ParkPointerTimeoutFactor : timeout);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, cancellation, requestTimeout.Token);
         uint number = 0;
         var completion = new TaskCompletionSource<XiaoFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -98,6 +104,7 @@ public sealed class XiaoClient : IDisposable
             // Keep the USB link only for command failures that allow cleanup or an explicit retry.
             keepSession = (command, result) switch
             {
+                (XiaoCommand.ParkPointer, XiaoResult.NotReady or XiaoResult.NotArmed or XiaoResult.Rejected) => true,
                 (XiaoCommand.Arm or XiaoCommand.Report or XiaoCommand.Release or XiaoCommand.Disarm, XiaoResult.NotReady) => true,
                 (XiaoCommand.Report, XiaoResult.NotArmed) => true,
                 (XiaoCommand.Arm or XiaoCommand.Report or XiaoCommand.Release or XiaoCommand.Disarm
@@ -107,6 +114,8 @@ public sealed class XiaoClient : IDisposable
             };
             if (result == XiaoResult.StorageFailed && command == XiaoCommand.ClearBond)
                 throw new IOException("XIAOの登録ファイルを削除できませんでした。登録状態を確認してから再試行してください。");
+            if (command == XiaoCommand.ParkPointer && keepSession)
+                throw new IOException("ポインターを移動できません。受信PCのマウス認識を確認するか、設定で自動移動をオフにしてください。");
             throw new IOException($"XIAO操作失敗: {result}。自動再送しません。");
         }
         catch (OperationCanceledException error) when (requestTimeout.IsCancellationRequested
