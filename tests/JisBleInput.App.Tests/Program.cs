@@ -577,7 +577,7 @@ internal static class UiTestProgram
                         "choosing the XIAO PC clears the guidance and becomes ready");
                     var speed = Find<ComboBox>(window, "InputSpeed");
                     var mode = Find<ComboBox>(window, "InputMode");
-                    Check(speed.Items.Cast<string>().SequenceEqual(new[] { "遅め（約600 ms/文字）", "標準（約205 ms/文字）", "最速（約175 ms/文字）" })
+                    Check(speed.Items.Cast<string>().SequenceEqual(new[] { "遅め（約600 ms/文字）", "標準（約240 ms/文字）", "最速（約175 ms/文字）" })
                         && speed.SelectedIndex == 1, "XIAO Japanese shows three production presets and defaults to standard");
                     speed.SelectedIndex = 0;
                     var send = Find<Button>(window, "SendButton");

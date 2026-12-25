@@ -709,7 +709,7 @@ Check(ImeKeyEncoder.EncodeCharacter('橋', JapaneseSpeed.XiaoSlow).Sum(step => s
         < ImeKeyEncoder.EncodeCharacter('橋').Sum(step => step.DelayMilliseconds),
     "XIAO slow waits less than half of the built-in Bluetooth standard per character");
 foreach (var (speed, milliseconds, conversionWait) in new[] { (JapaneseSpeed.XiaoSlow, 480, 150),
-    (JapaneseSpeed.XiaoStandard, 50, 15), (JapaneseSpeed.XiaoFastest, 25, 6) })
+    (JapaneseSpeed.XiaoStandard, 68, 15), (JapaneseSpeed.XiaoFastest, 25, 6) })
 {
     const string text = "橋・箸・端 ABC！\r\n\r\n橋\r\n";
     var snapshot = TextSnapshot.Create(text, allowLineBreaks: true);
@@ -722,6 +722,14 @@ foreach (var (speed, milliseconds, conversionWait) in new[] { (JapaneseSpeed.Xia
             $"{speed} has the advertised fixed wait and keeps the same IME key sequence");
         Check(steps.All(step => step.DelayMilliseconds > 0) && steps[13].DelayMilliseconds == conversionWait,
             $"{speed} keeps a positive wait after each report and the selected F5 conversion wait");
+        if (speed == JapaneseSpeed.XiaoStandard)
+            Check(steps.Select(step => step.DelayMilliseconds)
+                    .SequenceEqual(new[] { 4, 1, 4, 1, 2, 2, 2, 2, 2, 2, 2, 20, 4, 15, 4, 1 }),
+                "XIAO standard keeps the selected wait after every report");
+        if (speed == JapaneseSpeed.XiaoFastest)
+            Check(steps.Select(step => step.DelayMilliseconds)
+                    .SequenceEqual(new[] { 2, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 6, 2, 1 }),
+                "XIAO fastest keeps every wait");
         if (speed == JapaneseSpeed.XiaoSlow)
             Check(steps[11].DelayMilliseconds == 25 && steps[15].DelayMilliseconds == 70
                 && new[] { 0, 2, 12, 14 }.All(index => steps[index].DelayMilliseconds == 10)
@@ -737,6 +745,90 @@ foreach (var (speed, milliseconds, conversionWait) in new[] { (JapaneseSpeed.Xia
     Check(trialSender.State == SendState.KeysSent && receiver.Output == text
         && trialSender.ProgressInfo.ActiveElapsed == TimeSpan.FromMilliseconds((snapshot.UnitCount - lines) * milliseconds + lines * 350),
         $"{speed} preserves exact text in the receiver model and records elapsed time including Enter for each newline");
+}
+
+// XIAO standard: stopping, pausing or losing the target around the wait between
+// the last digit and F5 must not send later keys, and saved selections keep its timing.
+var xiaoStandardOptions = new SendOptions(Speed: JapaneseSpeed.XiaoStandard);
+var xiaoStandardSteps = ImeKeyEncoder.EncodeCharacter('橋', JapaneseSpeed.XiaoStandard);
+var xiaoStandardWait = xiaoStandardSteps.Sum(step => step.DelayMilliseconds);
+foreach (var stageEnd in new[] { 1, 4, 11, 12, 14, 16 })
+{
+    var transport = new FakeTransport(destination);
+    StagedSender? sender = null;
+    var waitAtStop = 0;
+    Task StopAtStage(int milliseconds, CancellationToken token)
+    {
+        if (transport.Frames.Count == stageEnd && waitAtStop == 0) { waitAtStop = milliseconds; sender!.Cancel(); }
+        token.ThrowIfCancellationRequested();
+        return Task.CompletedTask;
+    }
+    sender = new StagedSender(transport, StopAtStage);
+    await sender.SendAsync("橋本", destination, options: xiaoStandardOptions);
+    Check(waitAtStop == xiaoStandardSteps[stageEnd - 1].DelayMilliseconds && sender.State == SendState.StoppedPartial
+        && sender.ReleaseReportSent == true && transport.Frames[^1].All(value => value == 0)
+        && transport.Frames.Count(frame => frame.Any(value => value != 0)) == (stageEnd + 1) / 2,
+        "XIAO standard stops in the selected wait, sends no later key and releases every key");
+    Check((stageEnd > 12 || !transport.HasKey(0x3E)) && (stageEnd > 14 || !transport.HasKey(0x28)),
+        "stopping XIAO standard before F5 or commit sends neither key afterwards");
+}
+foreach (var pauseFrame in new[] { 5, 11, 12 })
+{
+    var receiver = new Receiver(InputMode.Off) { DriftOnCommit = true };
+    var transport = new FakeTransport(destination) { Receive = receiver.Accept };
+    var pausedClock = new ManualClock();
+    var sender = new StagedSender(transport,
+        (ms, _) => { pausedClock.Advance(TimeSpan.FromMilliseconds(ms)); return Task.CompletedTask; }, pausedClock);
+    transport.BeforeWrite = (_, _) =>
+    {
+        if (transport.Frames.Count == 16 + pauseFrame) sender.RequestPause();
+        return Task.CompletedTask;
+    };
+    var run = sender.SendAsync("日橋本", destination, options: xiaoStandardOptions);
+    Check(sender.State == SendState.Paused && !run.IsCompleted && !transport.Frames[^1].Any(value => value != 0),
+        "XIAO standard finishes the current character and releases keys before pausing");
+    pausedClock.Advance(TimeSpan.FromSeconds(30));
+    sender.Resume();
+    await run.WaitAsync(TimeSpan.FromSeconds(3));
+    Check(receiver.Output == "日橋本" && sender.State == SendState.KeysSent
+        && sender.ProgressInfo.ActiveElapsed == TimeSpan.FromMilliseconds(3 * xiaoStandardWait),
+        "XIAO standard resumes without loss or duplication and excludes the paused time");
+}
+var xiaoLostTransport = new FakeTransport(destination);
+var xiaoLostSender = new StagedSender(xiaoLostTransport, (_, _) =>
+{
+    if (xiaoLostTransport.Frames.Count == 12) xiaoLostTransport.Current = destination with { Generation = 6 };
+    return Task.CompletedTask;
+});
+await RejectAsync(() => xiaoLostSender.SendAsync("橋本", destination, options: xiaoStandardOptions),
+    "losing the target in the wait before F5 stops XIAO standard");
+Check(xiaoLostSender.State == SendState.Faulted && !xiaoLostTransport.HasKey(0x3E) && xiaoLostTransport.Frames.Count == 12,
+    "a lost target receives no F5, Enter or later character");
+
+var standardRoot = Path.Combine(Path.GetDirectoryName(presetPath)!, "xiao-standard");
+Directory.CreateDirectory(standardRoot);
+var savedStandard = new InputPreferencesStore(Path.Combine(standardRoot, "input-preferences.json"));
+savedStandard.Save(new InputPreferences(XiaoJapanesePreset: XiaoSpeedPreset.Standard));
+var restoredStandard = new InputSettings();
+restoredStandard.SetSpeed(2, useXiao: true);
+restoredStandard.Restore(savedStandard.Load());
+var standardPresets = new TextPresetStore(Path.Combine(standardRoot, "text-presets.json"));
+standardPresets.Save([new TextPreset("標準", "橋本", TextInputMode.Japanese, null, 1)]);
+Check(File.ReadAllText(Path.Combine(standardRoot, "text-presets.json")).Contains("\"standard\""),
+    "the stored XIAO standard identifier is unchanged");
+var presetStandard = new InputSettings();
+presetStandard.SetSpeed(0, useXiao: true);
+presetStandard.SetSpeed(standardPresets.Load().Presets.Single().XiaoSpeed!.Value, useXiao: true);
+foreach (var savedOptions in new[] { restoredStandard.Capture(useXiao: true), presetStandard.Capture(useXiao: true) })
+{
+    var transport = new FakeTransport(destination);
+    var waits = new List<int>();
+    var sender = new StagedSender(transport, (ms, _) => { waits.Add(ms); return Task.CompletedTask; });
+    await sender.SendAsync("橋橋", destination, options: savedOptions);
+    Check(waits.Take(32).SequenceEqual(xiaoStandardSteps.Concat(xiaoStandardSteps).Select(step => step.DelayMilliseconds))
+        && transport.Frames.Take(32).Select(Convert.ToHexString).SequenceEqual(
+            xiaoStandardSteps.Concat(xiaoStandardSteps).Select(step => Convert.ToHexString(step.Stroke.ToReport()))),
+        "saved settings and presets that select XIAO standard use the same keys and waits");
 }
 
 var jis = ReceiverKeyboardLayout.JapaneseJis;

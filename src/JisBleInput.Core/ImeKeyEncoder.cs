@@ -94,12 +94,13 @@ public static class ImeKeyEncoder
         // IME conversion. Its slow preset keeps the IME settling waits of the
         // built-in Bluetooth "Faster" preset (mode, F5 conversion, commit) and
         // the 25 ms settle before F5, but uses short key holds like the other
-        // XIAO presets. The two faster XIAO presets keep their 1.13.1 waits.
+        // XIAO presets. XIAO standard settles 20 ms before F5 to give the receiver
+        // time to take all four digits. The other waits are unchanged.
         var (keyDelay, digitDelay, lastDigit, imeOn, hiragana, convert, commit) = speed switch
         {
             JapaneseSpeed.Faster => (40, 20, 20, 60, 100, 150, 70),
             JapaneseSpeed.XiaoSlow => (10, 5, 25, 60, 100, 150, 70),
-            JapaneseSpeed.XiaoStandard => (4, 2, 2, 1, 1, 15, 1),
+            JapaneseSpeed.XiaoStandard => (4, 2, 20, 1, 1, 15, 1),
             JapaneseSpeed.XiaoFastest => (2, 1, 1, 1, 1, 6, 1),
             _ => throw new ArgumentException("日本語入力の速度を確認してください。")
         };
